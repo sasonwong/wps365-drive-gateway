@@ -25,8 +25,10 @@ function makeFake({ expired = false } = {}) {
       w.logins++;
       return { verification_uri: "https://example.test/verify", user_code: "ABCD-EFGH", device_code: "dc", interval: 0, expires_in: 600 };
     },
+    // loginGate：测试可以让「用户完成授权」等到它放行，避免靠计时（慢机器上 10ms 早就过了）
+    loginGate: null,
     async pollLogin() {
-      await new Promise((r) => setTimeout(r, 10));
+      await (w.loginGate ?? new Promise((r) => setTimeout(r, 10)));
       w.accessToken = "at-login";
       w.expiresAt = Date.now() + 3600_000;
     },
@@ -95,6 +97,8 @@ test("POST /refresh：强制刷新，即使本地 token 还没过期", async () 
 
 test("/login：首次返回链接并回调通知，授权完成后 token 可用", async () => {
   const fake = makeFake({ expired: true });
+  let authorize;
+  fake.loginGate = new Promise((r) => (authorize = r)); // 用户在第二次 /login 之后才完成授权
   const seen = [];
   const s = await serve(fake, { onLoginRequired: (u) => seen.push(u) });
   try {
@@ -105,6 +109,7 @@ test("/login：首次返回链接并回调通知，授权完成后 token 可用"
     // 第二次调用复用同一个链接，不重复发起授权
     assert.equal((await (await fetch(`${s.url}/login`, { headers: AUTH })).json()).url, d.url);
     assert.equal(fake.logins, 1);
+    authorize();
     // 等后台轮询完成（轮询是异步的，固定 sleep 在并发测试下会偶发不稳）
     for (let i = 0; i < 100 && fake.accessToken !== "at-login"; i++) await new Promise((r) => setTimeout(r, 5));
     const t = await (await fetch(`${s.url}/token`, { headers: AUTH })).json();
