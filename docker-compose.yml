@@ -4,7 +4,9 @@ services:
     container_name: wps365-drive-gateway
     restart: unless-stopped
     ports:
-      - "9000:9000"
+      # 只绑宿主机回环。要给内网其他机器用，把 127.0.0.1 换成宿主机的内网地址；
+      # 公网暴露请自行加 TLS 与访问控制
+      - "127.0.0.1:9000:9000"
     volumes:
       # 配置与凭证（tokens.json 自动生成，落盘持久化）
       - ./config.json:/app/config.json:ro
@@ -12,3 +14,7 @@ services:
     environment:
       # 覆盖默认 token 路径（持久化到 volume）
       WPS_GATEWAY_TOKEN: /app/data/tokens.json
+      # 容器内必须监听 0.0.0.0 端口映射才通；对外暴露范围由上面的 ports 决定
+      WPS_GATEWAY_HOST: 0.0.0.0
+    # 收到停止信号后等在途上传做完（网关侧上限见 config 的 shutdownTimeoutMs）
+    stop_grace_period: 90s

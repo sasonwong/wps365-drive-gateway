@@ -9,6 +9,8 @@ Type=simple
 ExecStart=/usr/bin/env node %h/wps365-drive-gateway/src/index.js
 Restart=always
 RestartSec=5
+# 停止时网关会等在途上传做完（上限 shutdownTimeoutMs，默认 60s），这里要比它长
+TimeoutStopSec=90
 
 [Install]
 WantedBy=default.target

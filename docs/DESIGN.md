@@ -22,6 +22,8 @@ S3 客户端 (aws cli / rclone / s3cmd ...)      restic / rustic
 │  网关 (Node.js + express)                            │
 │  ├─ /rest     REST 协议层 (src/rest.js)              │
 │  ├─ /*        S3 协议层 (src/s3.js, SigV4 + XML)     │
+│  ├─ 共用：目录缓存 (src/dircache.js) / 写闸门 /       │
+│  │        请求体落盘 (src/spool.js) / 下载代理        │
 │  └─ WPS 适配层 (src/wps.js：token / KSO-1 / 上传 )    │
 └──────────────────────────────────────────────────────┘
         │  HTTPS + Bearer token + KSO-1 签名头
@@ -38,7 +40,7 @@ S3 客户端 (aws cli / rclone / s3cmd ...)      restic / rustic
 | ListObjectsV2 | 列目录（前缀过滤在网关层做） | 同上 |
 | PutObject | 三段式上传 | `POST .../files/{parent_id}/request_upload` → PUT 直传 URL → `POST .../files/{parent_id}/commit_upload` |
 | GetObject | 下载 | `GET /v7/drives/{drive_id}/files/{file_id}/download` → 临时 URL |
-| HeadObject | 文件元数据 | `GET /v7/drives/{drive_id}/files/{file_id}/meta` |
+| HeadObject | 文件元数据（取自目录缓存里的 children 条目，不单独调接口） | 同列目录 |
 | DeleteObject | 删除（进回收站） | `POST /v7/drives/{drive_id}/files/{file_id}/delete` |
 
 **Bucket 与盘的绑定**：网关配置文件静态声明 `bucket name → drive_id`。个人盘与团队文档库的 drive_id 均可绑定。
@@ -80,7 +82,9 @@ restic 把用户名密码放在仓库 URL 里（`rest:http://user:pass@host/...`
 
 | 措施 | 实现 |
 |------|------|
-| 只读模式 | `readOnly: true` 时拒绝 S3 的 PUT/DELETE；REST 下拒绝建仓/上传，只放行删 `locks` |
+| 只读模式 | `readOnly: true` 时拒绝 S3 的 PUT/POST/DELETE（不收 body）；REST 下拒绝建仓/上传，只放行删 `locks` |
+| append-only | `appendOnlyPaths` 下禁止删除（S3 单删、批量删除逐 key 判断、REST 删除，`locks` 除外）与 S3 覆盖已有 key；存在性强制向 WPS 重查，不信缓存 |
+| 先验签名后收 body | 声明了 `x-amz-content-sha256` 的请求先验签名，未认证的请求不会让网关落盘 |
 | 删除进回收站 | WPS 删除 API 本身即进回收站，可从 `/v7/deleted_files` 恢复 |
 | 网络隔离 | 默认监听 `127.0.0.1`；公网暴露需自行加 TLS 与白名单 |
 | 凭证保护 | secret/refresh_token 不落日志；`tokens.json` chmod 600 |
@@ -88,12 +92,24 @@ restic 把用户名密码放在仓库 URL 里（`rest:http://user:pass@host/...`
 
 ## 6. 功能取舍（第一版）
 
-**实现**：ListBuckets / ListObjectsV2 + V1（prefix + delimiter + 分页）/ GetObject（流式转发 + Range）/ PutObject / DeleteObject / DeleteObjects（批量）/ HeadObject / CopyObject / Multipart 全流程（Create/UploadPart/Complete/Abort + ListParts/ListMultipartUploads）/ GetBucketLocation / KSO-1 签名 / token 自动续期 / 只读模式 / 多 S3 凭证 / **restic REST backend（§9）**。
+**实现**：ListBuckets / ListObjectsV2 + V1（prefix + delimiter + 分页）/ GetObject（流式转发 + Range）/ PutObject / DeleteObject / DeleteObjects（批量，不存在的 key 按 S3 语义报删除成功）/ HeadObject / CopyObject / Multipart 全流程（Create/UploadPart/Complete/Abort + ListParts/ListMultipartUploads）/ GetBucketLocation / aws-chunked 流式上传（含 CRC32 / SHA256 trailer 校验）/ KSO-1 签名 / token 自动续期 / 只读模式 / 多 S3 凭证 / **restic REST backend（§9）**。
+
+**上传路径**：所有 PUT 的请求体流式落临时文件（进程私有目录），同时算 sha256 / md5 / crc32，再走 WPS 三段式直传，
+不进内存。分块上传的每个分块也落盘，Complete 时按请求列出的编号顺序拼接（客户端并发传分块，到达顺序不可靠），
+再按 WPS 下发的块大小切块上传；未完成的会话 24 小时后连同临时文件清理。
+
+**ETag**：列举 / HEAD / GET / PUT 响应统一取 WPS 节点上的 `hash.sum`，没有时退回文件 id。不自己算 md5：
+32 位 hex 的 ETag 会被 rclone 当成 MD5 拿去比对本地文件。
+
+**列举顺序**：S3 要求按 key 字典序输出，网关按 key 续页（跳过 `<= 上一条 key` 的条目）。目录在 key 空间里是
+`name/`，所以每个目录的条目按「文件用 name、目录用 name/」排序，子目录在自己的排序位置上就地展开。
+否则 `a.txt`（`.` < `/`）与 `a/`、文件 `b` 与目录 `a/` 的相对顺序会错，续页时整批漏条目。
 
 **不做（后续按需加）**：
 - ACL / 策略 / 版本控制 / 标签
 - 任意 `x-amz-meta-*` 元数据；条件请求头（If-*）；`encoding-type=url`（rclone 增量对比用 `size_only = true`，见 README）
-- 大目录分页的深度缓存——逐级实时查询，路径 → ID 用 TTL 内存缓存
+- 预签名 URL（query 签名）、SigV4a；aws-chunked 的逐块签名不单独校验（与 UNSIGNED-PAYLOAD 同级，完整性靠 trailer 校验值）
+- 大目录分页的深度缓存——逐级查询，目录内容用 TTL 内存缓存（见 §9.4）
 - WebDAV、仓库删除/迁移（restic 本身没有 repo delete；WPS 删除又只能进回收站）
 
 ## 7. WPS API 依赖清单
@@ -105,7 +121,6 @@ restic 把用户名密码放在仓库 URL 里（`rest:http://user:pass@host/...`
 | 个人盘 | `GET /v7/drives?allotee_type=user` | kso.drive.readwrite |
 | 团队文档库 | `GET /v7/doclibs` | kso.doclib.read |
 | 列目录 | `GET /v7/drives/{id}/files/{pid}/children` | kso.file.read |
-| 元数据 | `GET /v7/drives/{id}/files/{fid}/meta` | kso.file.read |
 | 下载 | `GET /v7/drives/{id}/files/{fid}/download` | kso.file.read |
 | 上传 | `POST .../request_upload` + `POST .../commit_upload` | kso.file.readwrite |
 | 删除 | `POST /v7/drives/{id}/files/{fid}/delete` | kso.file.readwrite |
@@ -171,7 +186,7 @@ restic 的 REST 协议 URL 是 `/data/<sha256>`，但 rest-server 的磁盘布�
 
 - `data/<ab>/<abcdef…>`；`index` / `keys` / `locks` / `snapshots` 平铺
 - 因此同一个仓库既能用 S3 访问（看到 `data/ab/…`）也能用 REST 访问（URL 始终平）
-- 列举 `data/` = 并发拉 256 个分片再合并（并发 16）
+- 列举 `data/` = 并发拉 256 个分片再合并（并发数 = `listConcurrency`）
 
 ### 9.3 上传
 
@@ -182,16 +197,19 @@ pack 可达 128MB，不能整块进内存：
 3. `request_upload`（带 size + sha256 与 `on_name_conflict: overwrite`）→ 直传 → `commit_upload`
 4. 把新对象写进目录缓存，保证紧接着的 HEAD/GET 命中（WPS children 有最终一致窗口）
 
-并发受 `uploadConcurrency` 限制，临时文件在 `finally` 删除。
+并发受 `uploadConcurrency` 限制（与 S3 共用一个闸门，是全网关合计），临时文件在 `finally` 删除。
 
-### 9.4 缓存策略
+### 9.4 缓存策略（S3 与 REST 共用，`src/dircache.js`）
 
-`data/` 一次列举全量对象，不可能每个请求都做。REST 层自己维护 `parentId → Map(name → node)`：
+`data/` 一次列举全量对象，不可能每个请求都做。两条通道共用一份目录缓存 `driveId/parentId → Map(name → node)`，
+任一通道的写入另一条立即可见：
 
-- 读路径命中不了会强制刷新一次，让外部新增可见
-- 写/删直接改 Map，所以本进程的写入立即可见
-- TTL 60s 只作为外部改动的兜底
-- 不复用 S3 的 `childrenAll` 缓存：那边缓存的是排序数组，REST 需要可增删的 Map
+- TTL（`cacheTtlMs`，默认 30s）只作为外部改动的兜底
+- REST 的读路径命中不了会强制刷新一次，让外部新增可见；写前查重只看缓存
+- 同时拉 children 的请求数受 `listConcurrency` 限制（防 WPS 限流）
+- **覆盖层**：WPS children 有最终一致窗口（刚上传的可能列不出、刚删的可能还在）。本进程的写入/删除另记 60s，
+  重拉目录时叠加上去，窗口期内以本进程的操作为准；删除只盖掉被删的那个 id，外部新建的同名文件不受影响
+- 建目录前强制重拉一次父目录：缓存之外已存在的同名目录，`createFolder` 的 rename 会造出 `name(1)`
 
 ### 9.5 状态码契约（改动时必须保持）
 
@@ -237,3 +255,7 @@ WPS 的 OAuth 是**单会话**：同一 (应用, 用户) 第二次设备码授�
 - **注意**：WPS 的直传服务对部分出口会偶发卡住或返回 408/500，与客户端限速、并发无关。
   多机部署前先用 `scripts/bench-upload.mjs` 在目标机器上测一遍，再决定数据面走哪台。
 - 取舍：broker 挂了所有 WPS 备份停（数据安全不受影响），换取凭据只有一个维护点。
+
+**刷新单飞（所有模式）**：WPS 每次刷新都轮换 refresh_token，用旧值刷新必然 401。`WpsClient.refresh()`
+本身是单飞的：token 到期瞬间并发的请求只触发一次刷新。API 返回 401 时，如果发请求时用的 token
+已经被别的请求换掉，直接用新 token 重试；否则刷新一次再试，仍然 401 就报错——绝不循环刷新。

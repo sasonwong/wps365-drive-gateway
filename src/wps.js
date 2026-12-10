@@ -120,7 +120,14 @@ export class WpsClient {
     } catch { /* 文件损坏就按内存里的来 */ }
   }
 
-  async refresh() {
+  // 刷新必须单飞：WPS 每次刷新都轮换 refresh_token，并发的第二次刷新拿的是已作废的旧值，
+  // 必然 401。token 到期那一刻并发的请求（列举并发、多个上传）会同时走到这里。
+  refresh() {
+    this._refreshing ??= this.#doRefresh().finally(() => { this._refreshing = null; });
+    return this._refreshing;
+  }
+
+  async #doRefresh() {
     if (this.broker) return this.brokerCall("refresh");
     this.adoptFromFile();
     if (!this.refreshToken) throw new Error("无 refresh_token，需要重新设备码登录");
@@ -133,16 +140,19 @@ export class WpsClient {
         client_secret: this.cfg.clientSecret,
         refresh_token: this.refreshToken,
       }),
+      signal: AbortSignal.timeout(60_000),
     });
-    const d = await r.json();
+    const d = await r.json().catch(() => ({}));
     if (!d.access_token) throw new Error(`refresh failed: ${d.error ?? r.status}`);
     this.setTokens(d);
   }
 
   async ensureToken() {
     if (this.accessToken && Date.now() < this.expiresAt) return;
-    if (this.broker) return this.brokerCall("token");
-    await this.refresh();
+    if (!this.broker) return this.refresh();
+    // 客户端模式向 broker 取 token 同样单飞，避免过期瞬间并发打一串请求
+    this._fetchingToken ??= this.brokerCall("token").finally(() => { this._fetchingToken = null; });
+    return this._fetchingToken;
   }
 
   // 客户端模式：向 broker 换 access token。token=按需刷新，refresh=强制刷新（401 后用）
@@ -195,39 +205,42 @@ export class WpsClient {
   async request(method, uri, body, opts = {}) {
     await this.ensureToken();
     const rawBody = body ? JSON.stringify(body) : undefined;
-    const headers = {
-      Authorization: `Bearer ${this.accessToken}`,
-      ...(this.cfg.kso1Sign ? this.kso1Headers(method, uri, rawBody) : {}),
-      ...(rawBody ? { "Content-Type": "application/json" } : {}),
-    };
     // 限流（429000001，WPS 对 token 校验接口的频率限制，窗口秒级）短退避重试：1s/2s/4s
     // 默认只对 GET 做网络重试：POST 可能是 create/copy，重试会造出重复对象
-    const retryNet = opts.retryNet ?? method === "GET";
-    const { retryNet: _ignored, ...fetchOpts } = opts;
+    const { retryNet = method === "GET", ...fetchOpts } = opts;
+    let refreshed = false;
     for (let attempt = 0; ; attempt++) {
+      const token = this.accessToken;
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        ...(this.cfg.kso1Sign ? this.kso1Headers(method, uri, rawBody) : {}),
+        ...(rawBody ? { "Content-Type": "application/json" } : {}),
+      };
       // 没有超时的 fetch 会被半开连接拖死：连接不回包也不产生 I/O，请求永远不返回。
       // API 调用 60s 封顶，超时按网络错误交给上层重试。
       const r = await this.fetchRetry(() => fetch(this.cfg.apiBase + uri, {
         method, headers, body: rawBody, signal: AbortSignal.timeout(60_000), ...fetchOpts,
       }), retryNet);
       const data = await r.json().catch(() => ({}));
-      if (!r.ok || data.code !== 0) {
-        // token 过期/失效时用 refresh_token 重试一次
-        if (r.status === 401 || data.code === 400000003 || data.code === 401000001) {
+      if (r.ok && data.code === 0) return data.data;
+      // token 过期/失效：
+      //   - 别的请求已经换过 token（发出时用的不是当前值）→ 直接用新 token 重试，不再刷新
+      //   - 否则刷新一次再试；刷新后仍 401 就抛错，绝不循环刷新（每次刷新都会轮换 refresh_token）
+      if (r.status === 401 || data.code === 400000003 || data.code === 401000001) {
+        if (token !== this.accessToken && attempt < 3) continue;
+        if (!refreshed) {
+          refreshed = true;
           await this.refresh();
-          return this.request(method, uri, body, opts);
+          continue;
         }
-        if (data.code === 429000001 || r.status === 429) {
-          if (attempt < 3) {
-            await new Promise((res) => setTimeout(res, 1000 * 2 ** attempt));
-            continue;
-          }
-        }
-        const err = new Error(`WPS ${method} ${uri}: ${r.status} ${data.msg ?? data.message ?? ""} (${data.code ?? ""})`);
-        err.code = data.code;
-        throw err;
+      } else if ((data.code === 429000001 || r.status === 429) && attempt < 3) {
+        await new Promise((res) => setTimeout(res, 1000 * 2 ** attempt));
+        continue;
       }
-      return data.data;
+      const err = new Error(`WPS ${method} ${uri}: ${r.status} ${data.msg ?? data.message ?? ""} (${data.code ?? ""})`);
+      err.code = data.code;
+      err.httpStatus = r.status;
+      throw err;
     }
   }
 
@@ -257,13 +270,7 @@ export class WpsClient {
     return this.post(`/v7/drives/${driveId}/files/${fileId}/delete`, {});
   }
   // 三段式上传：request_upload → PUT 直传（KSO-1 签名）→ commit_upload
-  // 公网必传 hashes（sha256 至少一种）
-  async requestUpload(driveId, parentId, name, body) {
-    const sha256 = crypto.createHash("sha256").update(body).digest("hex");
-    return this.requestUploadHashed(driveId, parentId, name, body.length, sha256);
-  }
-
-  // body 已在别处落盘/算过哈希时用这个：避免把大文件读进内存
+  // 公网必传 hashes（sha256 至少一种）；body 先落盘并算好哈希，避免大文件进内存
   requestUploadHashed(driveId, parentId, name, size, sha256) {
     return this.post(`/v7/drives/${driveId}/files/${parentId}/request_upload`, {
       name,
@@ -273,28 +280,12 @@ export class WpsClient {
     }, { retryNet: true }); // 重试只会多建一个会过期的上传任务，幂等
   }
 
-  // 直传实体文件到云存储：KSO-1 签名 + 与申请接口相同的登录凭据（Bearer）
-  // 公网 wps.cn/kdocs.cn 域要求带登录凭据（文档「上传实体文件」）
-  async uploadStore(storeRequest, body) {
-    const url = new URL(storeRequest.url);
-    const contentType = "application/octet-stream";
-    const headers = this.kso1Headers(storeRequest.method ?? "PUT", url.pathname + url.search, body, contentType);
-    headers["Content-Length"] = body.length;
-    headers["Authorization"] = `Bearer ${this.accessToken}`;
-    const up = await this.fetchRetry(() => {
-      const out = throttleBody(body, this.uploadBucket); // 每次重试都要新建流
-      return fetch(url, {
-        method: storeRequest.method ?? "PUT", headers, body: out,
-        ...(out === body ? {} : { duplex: "half" }), // 流式 body 需要显式 half-duplex
-      });
-    });
-    if (!up.ok) throw new Error(`store upload failed: ${up.status} ${(await up.text()).slice(0, 120)}`);
-  }
   async commitUpload(driveId, parentId, uploadId) {
     return this.post(`/v7/drives/${driveId}/files/${parentId}/commit_upload`, { upload_id: uploadId });
   }
 
-  // 从磁盘文件直传（restic pack 可达 128MB，不能整块进内存）；哈希已在落盘时算好
+  // 从磁盘文件直传实体文件：KSO-1 签名 + 与申请接口相同的登录凭据（Bearer）。
+  // 公网 wps.cn/kdocs.cn 域要求带登录凭据（文档「上传实体文件」）；哈希已在落盘时算好
   async uploadStoreHashed(storeRequest, filePath, size, sha256) {
     const url = new URL(storeRequest.url);
     // 排障用：WPS 的直传地址分区域，海外的上传会偶发卡到 408/500

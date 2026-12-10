@@ -1,6 +1,13 @@
 // AWS Signature V4 服务端验证（标准算法，参考 AWS SigV4 规范）
 import crypto from "node:crypto";
 
+// 支持的流式载荷（aws-chunked）。SigV4a（ECDSA）不支持。
+export const STREAMING = new Set([
+  "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+  "STREAMING-AWS4-HMAC-SHA256-PAYLOAD",
+  "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+]);
+
 const AUTH_RE = /AWS4-HMAC-SHA256 Credential=([^/]+)\/(\d{8})\/([^/]*)\/([^/]*)\/aws4_request, SignedHeaders=([^,]+), Signature=([0-9a-f]{64})/;
 
 export function parseAuth(authHeader) {
@@ -27,6 +34,7 @@ function sha256Hex(data) {
 }
 
 // 校验请求签名。req: { method, url(原始 path+query), headers, rawBody(Buffer) }
+// opts.deferBodyCheck：只验签名不验 body（body 还没读），调用方读完后必须比对声明的哈希
 export function verifySigV4(req, credentials, opts = {}) {
   const auth = parseAuth(req.headers.authorization);
   if (!auth) return false;
@@ -63,18 +71,23 @@ export function verifySigV4(req, credentials, opts = {}) {
     .filter(Boolean)
     .join("");
 
-  // payload hash：优先 x-amz-content-sha256；hex 值时校验 body 未被篡改
+  // payload hash：优先 x-amz-content-sha256
+  //   hex 值：校验 body 未被篡改。opts.deferBodyCheck 时由调用方在读完 body 后自行比对
+  //           （S3 层先验签名再读 body：未认证的请求不该让网关收下整个请求体）
+  //   UNSIGNED-PAYLOAD / STREAMING-*：照字面参与签名；aws-chunked 的解码与校验在 s3.js
   const declared = req.headers["x-amz-content-sha256"];
   let payloadHash;
   if (!declared) {
-    payloadHash = sha256Hex(req.rawBody ?? Buffer.alloc(0));
-  } else if (declared === "UNSIGNED-PAYLOAD") {
+    if (opts.deferBodyCheck) return false; // 没声明哈希就必须先读 body，调用方不该走延迟校验
+    // bodySha256：body 已落盘、哈希在落盘时算好（S3 的 PUT），不再要求 rawBody 在内存里
+    payloadHash = opts.bodySha256 ?? sha256Hex(req.rawBody ?? Buffer.alloc(0));
+  } else if (declared === "UNSIGNED-PAYLOAD" || STREAMING.has(declared)) {
     payloadHash = declared;
   } else if (/^[0-9a-f]{64}$/.test(declared)) {
-    if (sha256Hex(req.rawBody ?? Buffer.alloc(0)) !== declared) return false; // body 被篡改
+    if (!opts.deferBodyCheck && sha256Hex(req.rawBody ?? Buffer.alloc(0)) !== declared) return false; // body 被篡改
     payloadHash = declared;
   } else {
-    return false; // STREAMING-* 等签名暂不支持
+    return false;
   }
 
   const canonicalRequest = [

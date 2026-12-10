@@ -11,13 +11,14 @@
 
 - ✅ S3 兼容：`ListBuckets` / `ListObjectsV2` / `ListObjects`(V1) / `GetObject`(Range) / `PutObject` / `DeleteObject` / `HeadObject` / `CopyObject` / `GetBucketLocation` / **Multipart Upload**（Create/UploadPart/Complete/Abort + ListParts/ListMultipartUploads）
 - ✅ 个人盘 + 团队文档库（`/v7/doclibs`）
-- ✅ AWS Signature V4 鉴权（静态 AK/SK，标准 S3 SDK 零改造接入）
+- ✅ AWS Signature V4 鉴权（静态 AK/SK，标准 S3 SDK 零改造接入），含 aws-chunked 流式上传（新版 SDK 默认的 CRC32 校验）
 - ✅ 支持 WPS 侧 **KSO-1 签名**（开发者后台「接口签名」开启时也能用）
 - ✅ delegated token 自动续期（refresh_token 长期有效，首次授权后无需人工干预）
 - ✅ 删除进回收站、只读模式、多凭证
 - ✅ 空目录自动清理（`pruneEmptyDirs` 可关）+ S3 directory marker（PUT `dir/` 建文件夹）
 - ✅ **restic / rustic 的 REST backend**（rest-server 兼容子集），备份不需要 rclone 中转
-- ✅ 纯 Node.js（≥20），仅依赖 `express` + `aws4`
+- ✅ 免鉴权健康检查 `/-/healthz`、优雅退出（等在途上传做完）
+- ✅ 纯 Node.js（≥20），运行时只依赖 `express`
 
 ## 快速开始
 
@@ -96,11 +97,12 @@ restic -r rest:http://gateway-admin:change-me@127.0.0.1:9000/rest/personal/backu
 - 已存在的对象 `POST` 返回 `403`；不存在的对象 `DELETE` 返回 `200`（幂等）
 - `GET` 的 `Range` 原样透传给 WPS 直链；`HEAD` 必须带准确的 `Content-Length`
 - 上传先落临时文件并算 sha256（对象名就是 sha256），再走 WPS 三段式上传；pack 不进内存
-  （临时目录用 `os.tmpdir()`，`TMPDIR` 可改）
+  （临时文件放在 `os.tmpdir()` 下的进程私有目录，退出时删除；`TMPDIR` 可改位置）
 
 ## Docker 部署
 
 ```bash
+mkdir -p data && sudo chown 1000:1000 data   # 容器以 node 用户（uid 1000）运行，data 要它可写
 docker compose up -d --build
 # 首次启动：从日志里拿设备码授权链接，浏览器打开完成登录
 docker compose logs -f wps365-drive-gateway
@@ -108,7 +110,9 @@ docker compose logs -f wps365-drive-gateway
 
 - `config.json` 挂载为只读（不入镜像），按 `config.example.json` 准备
 - `./data/tokens.json` 持久化登录态（refresh_token），重启不重新授权
-- 映射端口/限制监听地址按需改 `docker-compose.yml`
+- 容器内由环境变量 `WPS_GATEWAY_HOST=0.0.0.0` 监听所有地址，配置文件里的 `host` 不用改；
+  对外暴露范围由 `docker-compose.yml` 的 `ports` 决定，默认只绑宿主机回环 `127.0.0.1:9000`
+- 镜像自带 `HEALTHCHECK`（`/-/healthz`），`docker ps` 能看到健康状态
 
 ## 本机常驻（systemd 用户服务）
 
@@ -135,14 +139,35 @@ systemctl --user enable --now wps365-drive-gateway
 | `buckets` | bucket 名 → WPS drive_id 映射（个人盘/团队文档库均可） |
 | `readOnly` | true 时拒绝写操作 |
 | `listConcurrency` | 递归列举时并发拉取子目录的数量，默认 16。调大可加速大仓库列举（如 rustic/restic 的 pack 列表），过高会撞 WPS 限流 |
-| `cacheTtlMs` | 目录列表缓存时长，默认 30000（30s）。网关自身的写操作会立即失效缓存，只有外部（网页端/客户端）改动要等 TTL 生效 |
+| `cacheTtlMs` | 目录列表缓存时长，默认 30000（30s），S3 与 REST 共用一份缓存。网关自身的写入（任一通道）立即可见，只有外部（网页端/客户端）改动要等 TTL 生效 |
 | `uploadRate` / `downloadRate` | 网关到 WPS 的限速，数字（字节/秒）或字符串（`"2MiB"`、`"500KiB/s"`），0 或不写=不限。只在上行带宽有限的节点上设。上传按 64 KiB 分片节流，削的是突发峰值不只是平均速率 |
-| `uploadConcurrency` | 同时处理的写请求数，默认 2。S3 的请求体会驻留内存（闸门卡在读 body 之前），REST 的 pack 先落临时文件；两边都用这个值限制并发 |
+| `uploadConcurrency` | 同时处理的写请求数，默认 2，S3 与 REST **合计**（共用一个闸门）。请求体一律先落临时文件再直传 WPS，不进内存；闸门卡在收 body 之前 |
+| `appendOnlyPaths` | 路径级 append-only，条目形如 `"<bucket>/<路径>"`。其下只许新增：删除（含 S3 批量删除）被拒，S3 覆盖已有 key 被拒；restic 的 `locks` 照常可删 |
+| `exitOnUncaughtException` | 未捕获异常时是否退出，默认 false（记录后继续跑）。有 systemd / Docker 负责拉起时建议 true |
+| `shutdownTimeoutMs` | 收到 SIGTERM/SIGINT 后等在途请求完成的上限，默认 60000，超时强退 |
+
+环境变量：`WPS_GATEWAY_CONFIG`（配置路径）、`WPS_GATEWAY_TOKEN`（token 文件路径）、
+`WPS_GATEWAY_HOST`（监听地址，逗号分隔，优先于配置的 `host`）、`WPS_NOTIFY_CMD`（见 broker）。
+
+### 新版 AWS SDK / CLI
+
+新版 boto3 / AWS CLI v2 / SDK v3 默认给上传计算 CRC32，请求体用 aws-chunked 编码。网关会解码并校验
+trailer 里的 CRC32（需 Node ≥ 20.15 / 22.2，更早的版本跳过 CRC32 校验）与 SHA256。
+CRC32C / CRC64NVME 不校验。如果客户端因为别的原因报校验相关错误，可以设
+`AWS_REQUEST_CHECKSUM_CALCULATION=when_required` 退回旧行为。
+
+## 健康检查与停止
+
+- `GET /-/healthz`：无需鉴权，返回 `{"ok":true}` 或 503 `{"ok":false}`，不含任何细节。
+  access token 过期时会顺带刷新一次，所以它也反映「能否拿到 WPS 凭据」。
+  路径以 `-` 开头，S3 bucket 名不能以 `-` 开头，不会冲突
+- SIGTERM / SIGINT：停止接收新请求，等在途请求（尤其是上传）完成后退出，最长 `shutdownTimeoutMs`
 
 ## 安全说明
 
 - 默认只监听 `127.0.0.1`。公网暴露请自行加 TLS 与 IP 白名单
 - 删除操作走 WPS 回收站，可在网盘里恢复
+- 签名错误的请求在读请求体之前就被拒；只读模式下写请求同样不收 body
 - `tokens.json`（refresh_token）权限 600，请勿提交到 git
 - 完整威胁模型见 [docs/DESIGN.md §5](docs/DESIGN.md)
 

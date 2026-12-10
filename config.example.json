@@ -34,5 +34,7 @@
   "downloadRate": 0,
   "uploadConcurrency": 2,
   "appendOnlyPaths": [],
-  "autoBuckets": false
+  "autoBuckets": false,
+  "exitOnUncaughtException": false,
+  "shutdownTimeoutMs": 60000
 }

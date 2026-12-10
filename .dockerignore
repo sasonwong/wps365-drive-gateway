@@ -1,0 +1,13 @@
+# 构建只需要 package*.json 与 src/；凭证和本地状态不进构建上下文
+.git
+.github
+.claude
+.worktrees
+node_modules
+data
+config.json
+tokens.json
+*.log
+docs
+test
+scripts

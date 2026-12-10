@@ -6,7 +6,9 @@ import http from "node:http";
 
 export const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
-export function makeFakeWps({ pageSize = 3 } = {}) {
+// lagNew：模拟 WPS children 的最终一致窗口——新上传的文件暂时列不出来
+export function makeFakeWps({ pageSize = 3, lagNew = false } = {}) {
+  const hidden = new Set();     // lagNew 时尚未「可见」的文件 id
   const dirs = new Map([["0", new Map()]]);
   const blobs = new Map();     // fileId → Buffer
   const pending = new Map();   // uploadId → 元数据
@@ -33,7 +35,7 @@ export function makeFakeWps({ pageSize = 3 } = {}) {
     accessToken: "test-token",
     async children(_driveId, parentId, token) {
       calls.children++;
-      const all = [...(dirs.get(parentId) ?? new Map()).values()];
+      const all = [...(dirs.get(parentId) ?? new Map()).values()].filter((n) => !hidden.has(n.id));
       const start = Number(token || 0);
       const next = start + pageSize < all.length ? String(start + pageSize) : "";
       return { items: all.slice(start, start + pageSize), next_page_token: next };
@@ -57,6 +59,7 @@ export function makeFakeWps({ pageSize = 3 } = {}) {
       const rec = pending.get(uploadId);
       const node = { id: uploadId, name: rec.name, type: "file", size: rec.body.length };
       dirs.get(parentId).set(rec.name, node);
+      if (lagNew) hidden.add(uploadId);
       blobs.set(uploadId, rec.body);
       pending.delete(uploadId);
       return node;
@@ -68,10 +71,40 @@ export function makeFakeWps({ pageSize = 3 } = {}) {
     async downloadUrl(_driveId, fileId) {
       return `http://127.0.0.1:${port}/${fileId}`;
     },
+    // 分块上传：固定 4 字节一块，用来验证网关按 WPS 块大小重新切块
+    async multipartCreate(_driveId, parentId, name, size, sum) {
+      const upload_id = `mp-${seq++}`;
+      pending.set(upload_id, { parentId, name, size, sum, parts: [] });
+      return { upload_id, upload_addr: `http://127.0.0.1:1/${upload_id}`, part_size: 4, part_count: Math.ceil(size / 4) };
+    },
+    async multipartPutPart(addr, n, buf) {
+      pending.get(addr.split("/").pop()).parts[n - 1] = Buffer.from(buf);
+    },
+    async multipartCommit(uploadId) {
+      const rec = pending.get(uploadId);
+      const body = Buffer.concat(rec.parts);
+      if (body.length !== rec.size || sha256(body) !== rec.sum) throw new Error("fake: multipart content mismatch");
+      const node = { id: uploadId, name: rec.name, type: "file", size: body.length };
+      dirs.get(rec.parentId).set(rec.name, node);
+      blobs.set(uploadId, body);
+      pending.delete(uploadId);
+      return node;
+    },
+    async post(uri, body) {
+      if (!uri.endsWith("/batch_delete")) throw new Error(`fake: unsupported POST ${uri}`);
+      for (const id of body.file_ids) {
+        blobs.delete(id);
+        for (const m of dirs.values()) for (const [k, v] of m) if (v.id === id) m.delete(k);
+        dirs.delete(id);
+      }
+      return { task_id: "task-1" };
+    },
+    async taskMeta() { return { status: "success", failed: 0 }; },
   };
 
   return {
     wps, dirs, blobs, calls,
+    reveal: () => hidden.clear(), // 最终一致窗口结束
     // 翻完所有页（测试断言用）
     async allChildren(parentId, driveId = "drive-1") {
       const out = [];

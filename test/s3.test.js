@@ -305,3 +305,109 @@ test("append-only：冷仓路径下的 DELETE 被拒，其他路径照常", asyn
     assert.deepEqual(deleted, ["f2"]);
   } finally { await new Promise((r) => srv.close(r)); }
 });
+
+// ── 回归：列举顺序必须是 key 的字典序 ─────────────────────────────
+// 目录在 key 空间里是 "name/"：同层的文件 "b" 排在目录 "a/" 之后，"a.txt" 排在 "a/" 之前。
+// 曾经先输出当前目录的全部文件、再展开子目录，续页游标「跳过 <= lastKey」就把
+// 排在前面的子目录内容整批跳过（递归列举漏 a/x），delimiter 列举漏 a.txt。
+function treeApp(tree, extra = {}) {
+  const wps = { accessToken: "t", children: async (_d, parent) => ({ items: tree[parent] ?? [], next_page_token: "" }) };
+  const app = createS3App({ wps, buckets: [{ name: "b", driveId: `d-${Math.random()}` }], creds: [{ accessKey: "test", secretKey: "test-secret" }], pruneEmptyDirs: false, ...extra });
+  const srv = app.listen(0);
+  const get = (path) => new Promise((resolve, reject) => {
+    const host = `127.0.0.1:${srv.address().port}`;
+    const signed = aws4.sign({ method: "GET", path, host, headers: { host }, body: "", service: "s3", region: "us-east-1" }, { accessKeyId: "test", secretAccessKey: "test-secret" });
+    http.request({ host: "127.0.0.1", port: srv.address().port, method: "GET", path, headers: signed.headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve(Buffer.concat(chunks).toString()));
+    }).on("error", reject).end();
+  });
+  const head = (path) => new Promise((resolve, reject) => {
+    const host = `127.0.0.1:${srv.address().port}`;
+    const signed = aws4.sign({ method: "HEAD", path, host, headers: { host }, body: "", service: "s3", region: "us-east-1" }, { accessKeyId: "test", secretAccessKey: "test-secret" });
+    http.request({ host: "127.0.0.1", port: srv.address().port, method: "HEAD", path, headers: signed.headers }, (res) => {
+      res.resume();
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers }));
+    }).on("error", reject).end();
+  });
+  return { get, head, close: () => new Promise((r) => srv.close(r)) };
+}
+const f = (id, name) => ({ id, name, type: "file", size: 1, mtime: 1700000000 });
+const d = (id, name) => ({ id, name, type: "folder" });
+const mixedTree = {
+  "0": [d("d-a", "a"), f("f1", "a.txt"), f("f2", "a-b"), f("f3", "b"), d("d-c", "c"), f("f4", "a0")],
+  "d-a": [f("f5", "x"), d("d-ab", "b"), f("f6", "a.txt")],
+  "d-ab": [f("f7", "y")],
+  "d-c": [f("f8", "z")],
+};
+const allMixed = ["a-b", "a.txt", "a/a.txt", "a/b/y", "a/x", "a0", "b", "c/z"]; // 字典序
+const prefixesOf = (xml) => [...xml.matchAll(/<Prefix>([^<]+)<\/Prefix>/g)].map((m) => m[1]);
+
+test("递归列举：文件名排在子目录之后时，子目录内容不丢，顺序为字典序", async () => {
+  const p = treeApp(mixedTree);
+  try {
+    const xml = await p.get("/b?list-type=2");
+    assert.deepEqual([...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map((m) => m[1]), allMixed);
+  } finally { await p.close(); }
+});
+
+test("delimiter 列举：同名前缀的文件（a.txt、a-b）与目录 a/ 并存时都在", async () => {
+  const p = treeApp(mixedTree);
+  try {
+    const xml = await p.get("/b?list-type=2&delimiter=%2F");
+    assert.deepEqual([...xml.matchAll(/<Key>([^<]+)<\/Key>/g)].map((m) => m[1]), ["a-b", "a.txt", "a0", "b"]);
+    assert.deepEqual(prefixesOf(xml).filter((x) => x.endsWith("/")), ["a/", "c/"]);
+  } finally { await p.close(); }
+});
+
+test("递归列举 max-keys=1 逐页续页：结果精确等于全集（混合目录/文件）", async () => {
+  const p = treeApp(mixedTree);
+  try {
+    const seen = [];
+    let token = "";
+    for (let i = 0; i < 20; i++) {
+      const xml = await p.get(`/b?list-type=2&max-keys=1${token ? `&continuation-token=${encodeURIComponent(token)}` : ""}`);
+      seen.push(...keysOf(xml));
+      if (!/<IsTruncated>true/.test(xml)) break;
+      token = xml.match(/<NextContinuationToken>([^<]+)</)[1];
+    }
+    assert.deepEqual(seen, allMixed);
+  } finally { await p.close(); }
+});
+
+test("delimiter 列举 max-keys=1 逐页续页：文件与公共前缀交错也不漏", async () => {
+  const p = treeApp(mixedTree);
+  try {
+    const seen = [];
+    let token = "";
+    for (let i = 0; i < 20; i++) {
+      const xml = await p.get(`/b?list-type=2&delimiter=%2F&max-keys=1${token ? `&continuation-token=${encodeURIComponent(token)}` : ""}`);
+      seen.push(...keysOf(xml), ...prefixesOf(xml).filter((x) => x.endsWith("/")));
+      if (!/<IsTruncated>true/.test(xml)) break;
+      token = xml.match(/<NextContinuationToken>([^<]+)</)[1];
+    }
+    assert.deepEqual(seen, ["a-b", "a.txt", "a/", "a0", "b", "c/"]);
+  } finally { await p.close(); }
+});
+
+test("IsTruncated 精确：恰好取完时不再给续页 token", async () => {
+  const p = treeApp({ "0": [f("f1", "k1"), f("f2", "k2")] });
+  try {
+    const xml = await p.get("/b?list-type=2&max-keys=2");
+    assert.match(xml, /<IsTruncated>false/);
+    assert.doesNotMatch(xml, /NextContinuationToken/);
+  } finally { await p.close(); }
+});
+
+test("HEAD 直接用目录缓存里的元数据，不调 /meta；ETag 与列举一致", async () => {
+  const p = treeApp({ "0": [{ ...f("f1", "k"), size: 7, hash: { sum: "abc" } }] });
+  try {
+    // treeApp 的 fake 没有 meta()：如果 HEAD 还去调 /meta 会 500
+    const r = await p.head("/b/k");
+    assert.equal(r.status, 200);
+    assert.equal(r.headers["content-length"], "7");
+    assert.equal(r.headers.etag, '"abc"');
+    assert.match(await p.get("/b?list-type=2"), /<ETag>"abc"<\/ETag>/);
+  } finally { await p.close(); }
+});

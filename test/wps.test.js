@@ -150,3 +150,67 @@ test("request() 的 GET 会重试网络错误，POST 不会", async () => {
     globalThis.fetch = orig;
   }
 });
+
+// ── token 刷新：单飞 + 401 不循环 ──────────────────────────────
+// WPS 每次刷新都轮换 refresh_token：并发刷新时第二个拿着已作废的旧值去刷必然 401。
+function tokenServer({ apiStatus = () => 200 } = {}) {
+  const seen = { refresh: 0, api: 0, refreshTokens: [] };
+  let gen = 0;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", async () => {
+      if (req.url.startsWith("/oauth2/token")) {
+        seen.refresh++;
+        seen.refreshTokens.push(new URLSearchParams(body).get("refresh_token"));
+        await new Promise((r) => setTimeout(r, 30)); // 让并发请求有机会叠在一起
+        gen++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ access_token: `a${gen}`, refresh_token: `r${gen}`, expires_in: 3600 }));
+      }
+      seen.api++;
+      const st = apiStatus(req);
+      res.writeHead(st, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(st === 200 ? { code: 0, data: { auth: req.headers.authorization } } : { code: 401000001, msg: "invalid token" }));
+    });
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
+    const port = server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wps-sf-"));
+    const tokenFile = path.join(dir, "tokens.json");
+    fs.writeFileSync(tokenFile, JSON.stringify({ access_token: "a0", refresh_token: "r0", expires_at: 0 })); // 已过期
+    const wps = new WpsClient({ apiBase: `http://127.0.0.1:${port}`, tokenUrl: `http://127.0.0.1:${port}/oauth2/token`, clientId: "c", clientSecret: "s", kso1Sign: false }, tokenFile);
+    resolve({ wps, seen, close: () => { server.close(); fs.rmSync(dir, { recursive: true, force: true }); } });
+  }));
+}
+
+test("token 过期时并发 10 个请求只刷新一次，全部成功", async () => {
+  const t = await tokenServer();
+  try {
+    const rs = await Promise.all(Array.from({ length: 10 }, () => t.wps.get("/v7/x")));
+    assert.equal(t.seen.refresh, 1);
+    assert.deepEqual(t.seen.refreshTokens, ["r0"]);
+    for (const r of rs) assert.equal(r.auth, "Bearer a1");
+  } finally { t.close(); }
+});
+
+test("刷新后仍 401：只刷新一次就抛错，不无限循环", async () => {
+  const t = await tokenServer({ apiStatus: () => 401 });
+  try {
+    t.wps.accessToken = "a0"; t.wps.expiresAt = Date.now() + 3600_000; // token 看起来有效
+    await assert.rejects(t.wps.get("/v7/x"), /401/);
+    assert.equal(t.seen.refresh, 1);
+    assert.equal(t.seen.api, 2); // 原请求 + 刷新后重试一次
+  } finally { t.close(); }
+});
+
+test("并发请求同时收到 401：只刷新一次，其余直接用新 token 重试", async () => {
+  // 旧 token a0 被服务端判无效，新 token 有效
+  const t = await tokenServer({ apiStatus: (req) => (req.headers.authorization === "Bearer a0" ? 401 : 200) });
+  try {
+    t.wps.accessToken = "a0"; t.wps.expiresAt = Date.now() + 3600_000;
+    const rs = await Promise.all(Array.from({ length: 8 }, () => t.wps.get("/v7/x")));
+    assert.equal(t.seen.refresh, 1);
+    for (const r of rs) assert.equal(r.auth, "Bearer a1");
+  } finally { t.close(); }
+});

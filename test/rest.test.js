@@ -185,3 +185,36 @@ test("append-only：仓库路径下删除被拒，locks 例外，仓库外照常
     await new Promise((r) => srv.close(r));
   }
 });
+
+test("并发上传落到同一个新分片：分片目录只建一次（不出现 xx(1)）", async () => {
+  const f2 = makeFakeWps({ pageSize: 3 });
+  await f2.listen();
+  let creates = 0;
+  const orig = f2.wps.createFolder;
+  f2.wps.createFolder = async (...a) => { creates++; await new Promise((r) => setTimeout(r, 20)); return orig(...a); };
+  const app = express();
+  app.use("/rest", createRestApp({ wps: f2.wps, buckets: [{ name: "p", driveId: "drive-1" }], creds: [{ accessKey: "user", secretKey: "pass" }], uploadConcurrency: 8 }));
+  const srv = app.listen(0, "127.0.0.1");
+  await new Promise((r) => srv.once("listening", r));
+  const url = (p) => `http://127.0.0.1:${srv.address().port}/rest/p/r${p}`;
+  try {
+    assert.equal((await fetch(url("/?create=true"), { method: "POST", headers: { Authorization: auth } })).status, 200);
+    const before = creates;
+    // 构造 4 个 sha256 前两位相同的对象：同时上传，全部落进同一个新分片
+    const shard = "ab", same = [];
+    for (let i = 0; same.length < 4; i++) {
+      const b = Buffer.from(`blob-${i}`);
+      if (sha(b).startsWith(shard)) same.push(b);
+    }
+    const rs = await Promise.all(same.map((b) => fetch(url(`/data/${sha(b)}`), { method: "POST", body: b, headers: { Authorization: auth } })));
+    for (const r of rs) assert.equal(r.status, 200);
+    assert.equal(creates - before, 1, "同一个分片目录被创建了多次");
+    const repo = (await f2.allChildren("0")).find((n) => n.name === "r");
+    const data = (await f2.allChildren(repo.id)).find((n) => n.name === "data");
+    assert.deepEqual((await f2.allChildren(data.id)).map((n) => n.name), [shard]);
+  } finally {
+    srv.closeAllConnections();
+    await new Promise((r) => srv.close(r));
+    await f2.close();
+  }
+});
