@@ -222,3 +222,70 @@ test("WPS 忙且重试用尽：S3 回 503 SlowDown（客户端会退避重试）
     assert.match(String(r.body), /SlowDown/);
   } finally { await t.close(); }
 });
+
+test("DELETE 不存在的 key → 204（S3 语义；客户端超时重试时第一次其实已删掉）", async () => {
+  const t = await setup();
+  try {
+    assert.equal((await t.s3("DELETE", "/b/never/existed.txt")).status, 204);
+  } finally { await t.close(); }
+});
+
+test("连续删除同目录的文件：响应不等清理；空目录在后台只清理一次", async () => {
+  const t = await setup();
+  try {
+    for (const k of ["p/x/f1", "p/x/f2", "p/x/f3", "p/keep"]) assert.equal((await t.s3("PUT", `/b/${k}`, { body: k })).status, 200);
+    let batchDeletes = 0;
+    const post = t.fake.wps.post;
+    t.fake.wps.post = async (...a) => { batchDeletes++; return post(...a); };
+    for (const k of ["p/x/f1", "p/x/f2", "p/x/f3"]) assert.equal((await t.s3("DELETE", `/b/${k}`)).status, 204);
+    assert.equal(batchDeletes, 0, "清理不该阻塞在 DELETE 响应里");
+    await new Promise((r) => setTimeout(r, 2500)); // 去抖 + 任务轮询
+    assert.equal(batchDeletes, 1, "同一目录只该清理一次");
+    const keys = keysOf((await t.s3("GET", "/b?list-type=2")).body);
+    assert.deepEqual(keys, ["p/keep"]);
+    const p = await t.dirs.resolve("drive-1", ["p"]);
+    assert.equal((await t.fake.allChildren(p.id)).some((n) => n.name === "x"), false, "空目录 p/x 没被清理");
+  } finally { await t.close(); }
+});
+
+test("batch_delete 任务以未知终态结束：立即报错并带上状态，不轮询到超时", async () => {
+  const t = await setup();
+  try {
+    assert.equal((await t.s3("PUT", "/b/dir/", { body: "" })).status, 200); // 建目录
+    t.fake.wps.taskMeta = async () => ({ status: "cancelled", failed: 0 });
+    const t0 = Date.now();
+    const r = await t.s3("DELETE", "/b/dir/");
+    assert.equal(r.status, 500);
+    assert.match(String(r.body), /status=cancelled/);
+    assert.ok(Date.now() - t0 < 5000, "应当在第一次轮询后就结束");
+  } finally { await t.close(); }
+});
+
+test("空目录清理按 bucket 串行：多个兄弟目录同时变空时，删除任务不并发", async () => {
+  const t = await setup();
+  try {
+    const keys = ["q/a/f", "q/b/f", "q/c/f", "q/d/f"];
+    for (const k of keys) assert.equal((await t.s3("PUT", `/b/${k}`, { body: k })).status, 200);
+    let running = 0, maxRunning = 0;
+    const post = t.fake.wps.post, meta = t.fake.wps.taskMeta;
+    t.fake.wps.post = async (...a) => { running++; maxRunning = Math.max(maxRunning, running); return post(...a); };
+    t.fake.wps.taskMeta = async () => { running--; return meta(); };
+    await Promise.all(keys.map((k) => t.s3("DELETE", `/b/${k}`)));
+    await new Promise((r) => setTimeout(r, 6000));
+    assert.equal(maxRunning, 1, "清理任务出现了并发");
+    assert.equal((await t.fake.allChildren("0")).some((n) => n.name === "q"), false, "q/ 应被逐级清理掉");
+  } finally { await t.close(); }
+});
+
+test("清理任务失败（WPS 目录锁）：退避重试，最终清理掉", async () => {
+  const t = await setup();
+  try {
+    assert.equal((await t.s3("PUT", "/b/r/x/f", { body: "f" })).status, 200);
+    let fails = 1;
+    const meta = t.fake.wps.taskMeta;
+    t.fake.wps.taskMeta = async () => (fails-- > 0 ? { status: "failed", failed: 0 } : meta());
+    assert.equal((await t.s3("DELETE", "/b/r/x/f")).status, 204);
+    await new Promise((r) => setTimeout(r, 6000)); // 去抖 1s + 失败 + 重试去抖 2s + 任务
+    assert.equal((await t.fake.allChildren("0")).some((n) => n.name === "r"), false, "重试后 r/ 应被清理");
+  } finally { await t.close(); }
+});

@@ -16,6 +16,9 @@ const NS = "http://s3.amazonaws.com/doc/2006-03-01/";
 const MAX_SMALL_BODY = 16 * 1024 * 1024; // 非 PUT 请求体（DeleteObjects / Complete 的 XML）进内存，设上限
 const MPU_TTL_MS = 24 * 3600_000;        // 未完成的分块上传会话保留时长，过期连同临时文件清掉
 const HEX64 = /^[0-9a-f]{64}$/;
+const PRUNE_DEBOUNCE_MS = 1000;            // 删除后等这么久再清理空目录：让同一批兄弟文件先删完
+const PRUNE_RETRIES = 3;                   // 清理任务失败后的重试次数（间隔按 2 倍递增）
+const TASK_IN_PROGRESS = new Set(["running", "pending", "queued", "waiting", "processing", "", undefined]);
 
 function xmlEscape(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -430,16 +433,7 @@ export function createS3App({
           for (const c of chunk) errEntry(c.key, "InternalError", e.message);
         }
       }
-      if (pruneEmptyDirs) {
-        const seen = new Set();
-        for (const c of done) {
-          const pp = splitKey(c.key).slice(0, -1);
-          const pk = pp.join("/");
-          if (seen.has(pk)) continue;
-          seen.add(pk);
-          await pruneEmptyFolders(b, pp);
-        }
-      }
+      if (pruneEmptyDirs) for (const c of done) schedulePrune(b, splitKey(c.key).slice(0, -1));
       const out = quiet ? [] : deleted.map((k) => `  <Deleted><Key>${xmlEscape(k)}</Key></Deleted>`);
       res.type("xml").send(`<?xml version="1.0" encoding="UTF-8"?>
 <DeleteResult xmlns="${NS}">\n${out.join("\n")}${errors.join("\n")}\n</DeleteResult>`);
@@ -528,7 +522,8 @@ export function createS3App({
       const parts = splitKey(req.params[0]);
       const parent = await dirs.resolve(b.driveId, parts.slice(0, -1));
       const file = parent && parts.length ? await dirs.child(b.driveId, parent.id, parts.at(-1)) : null;
-      if (!file) return noKey(res);
+      // 不存在按 S3 语义回 204（删除幂等）：客户端超时重试时，第一次其实已经删掉了
+      if (!file) return res.status(204).end();
       if (file.type === "folder") {
         await batchDelete(b.driveId, [file.id]); // delete_file 不支持文件夹，文件夹必须走 batch_delete（异步）
         dirs.invalidate(b.driveId, file.id);
@@ -536,8 +531,8 @@ export function createS3App({
         await wps.deleteFile(b.driveId, file.id);
       }
       dirs.remove(b.driveId, parent.id, file.name);
-      if (pruneEmptyDirs) await pruneEmptyFolders(b, parts.slice(0, -1));
       res.status(204).end();
+      if (pruneEmptyDirs) schedulePrune(b, parts.slice(0, -1));
     } catch (e) { next(e); }
   });
 
@@ -552,36 +547,73 @@ export function createS3App({
   });
 
   // ── 工具 ──────────────────────────────────────────────────────
-  // batch_delete 是异步任务：轮询到成功为止；失败或超时抛错（调用方据此决定是否报删除成功）
+  // batch_delete 是异步任务：轮询到结束为止；失败或超时抛错（调用方据此决定是否报删除成功）。
+  // 实测状态先是 running、完成后 success；文档没列出全部取值，所以「不在进行中」就算结束，
+  // 结束但不是 success 一律按失败处理并带上实际状态——否则遇到没见过的终态会一直轮询到超时。
   async function batchDelete(driveId, fileIds) {
     const t = await wps.post(`/v7/drives/${driveId}/files/batch_delete`, { file_ids: fileIds });
+    let last = "";
     for (let i = 0; i < 60; i++) {
-      await new Promise((r) => setTimeout(r, i === 0 ? 500 : 2000));
+      await new Promise((r) => setTimeout(r, i === 0 ? 500 : 1000));
       const m = await wps.taskMeta(t.task_id);
-      if (m.failed > 0) throw new Error(`batch delete task failed: ${t.task_id}`);
-      if (m.status === "success" || m.status === "done") return;
+      last = m.status;
+      if (m.failed > 0) throw new Error(`batch delete task failed (status=${m.status}, failed=${m.failed})`);
+      if (m.status === "success") return;
+      if (!TASK_IN_PROGRESS.has(m.status)) throw new Error(`batch delete task ended with status=${m.status}`);
     }
-    throw new Error(`batch delete task timeout: ${t.task_id}`);
+    throw new Error(`batch delete task timeout (last status=${last})`);
+  }
+
+  // 空目录清理放到后台：DELETE 不必等 WPS 的异步任务（曾因此让客户端超时重试）。
+  //   - 按目录去抖：一批兄弟文件连续删除只清理一次
+  //   - 同一 bucket 的清理串行执行：实测 WPS 对同一棵树上并发的目录删除任务会以 status=failed 结束
+  //   - 失败（与用户的删除撞上目录锁）退避后重试几次
+  const pruneState = new Map(); // bucket/path → { again }
+  const pruneChain = new Map(); // bucket → 串行队列尾
+  function schedulePrune(b, parts, attempt = 0) {
+    if (parts.length === 0) return;
+    const pk = `${b.name}/${parts.join("/")}`;
+    const st = pruneState.get(pk);
+    if (st) { st.again = true; return; }
+    const s = { again: false };
+    pruneState.set(pk, s);
+    setTimeout(() => {
+      const run = async () => {
+        let ok = true;
+        try {
+          do { s.again = false; ok = await pruneEmptyFolders(b, parts); } while (ok && s.again);
+        } finally {
+          pruneState.delete(pk);
+        }
+        if (!ok && attempt < PRUNE_RETRIES) schedulePrune(b, parts, attempt + 1);
+        else if (!ok) console.warn(`[s3] 清理空目录放弃（重试 ${PRUNE_RETRIES} 次仍失败）: ${pk}`);
+      };
+      const tail = (pruneChain.get(b.name) ?? Promise.resolve()).then(run).catch((e) => console.warn("[s3] 清理空目录出错:", e.message));
+      pruneChain.set(b.name, tail);
+      tail.finally(() => { if (pruneChain.get(b.name) === tail) pruneChain.delete(b.name); });
+    }, PRUNE_DEBOUNCE_MS * 2 ** attempt).unref();
   }
 
   // 删除对象后清理变空的父目录（WPS 目录是真实实体，S3 语义下 purge/rm 会留空目录）。
   // 从最深层向上，有内容即停；下次 PUT 会自动重建目录。
   // 判断「空」用强制重拉 + 覆盖层：本进程刚上传、WPS 还没列出来的文件也算内容，不会误删。
+  // 返回 false 表示删除任务失败、值得稍后重试。
   async function pruneEmptyFolders(b, parentParts) {
     for (let i = parentParts.length; i > 0; i--) {
       const gp = await dirs.resolve(b.driveId, parentParts.slice(0, i - 1));
       const dir = gp && await dirs.child(b.driveId, gp.id, parentParts[i - 1]);
-      if (!dir || dir.type !== "folder") return;
-      if ((await dirs.map(b.driveId, dir.id, { refresh: true })).size > 0) return;
+      if (!dir || dir.type !== "folder") return true;
+      if ((await dirs.map(b.driveId, dir.id, { refresh: true })).size > 0) return true;
       try {
         await batchDelete(b.driveId, [dir.id]);
       } catch (e) {
-        console.warn("[s3] 清理空目录失败:", e.message);
-        return;
+        console.warn(`[s3] 清理空目录失败（稍后重试）: ${e.message}`);
+        return false;
       }
       dirs.remove(b.driveId, gp.id, dir.name);
       dirs.invalidate(b.driveId, dir.id);
     }
+    return true;
   }
 
   // 列举：迭代式 DFS，按 S3 key 的字典序输出 + 按 key 续页。

@@ -92,7 +92,7 @@ restic 把用户名密码放在仓库 URL 里（`rest:http://user:pass@host/...`
 
 ## 6. 功能取舍（第一版）
 
-**实现**：ListBuckets / ListObjectsV2 + V1（prefix + delimiter + 分页）/ GetObject（流式转发 + Range）/ PutObject / DeleteObject / DeleteObjects（批量，不存在的 key 按 S3 语义报删除成功）/ HeadObject / CopyObject / Multipart 全流程（Create/UploadPart/Complete/Abort + ListParts/ListMultipartUploads）/ GetBucketLocation / aws-chunked 流式上传（含 CRC32 / SHA256 trailer 校验）/ KSO-1 签名 / token 自动续期 / 只读模式 / 多 S3 凭证 / **restic REST backend（§9）**。
+**实现**：ListBuckets / ListObjectsV2 + V1（prefix + delimiter + 分页）/ GetObject（流式转发 + Range）/ PutObject / DeleteObject / DeleteObject / DeleteObjects（不存在的 key 按 S3 语义报删除成功；空目录清理在后台按目录去抖，删除请求不等 WPS 的异步任务）/ HeadObject / CopyObject / Multipart 全流程（Create/UploadPart/Complete/Abort + ListParts/ListMultipartUploads）/ GetBucketLocation / aws-chunked 流式上传（含 CRC32 / SHA256 trailer 校验）/ KSO-1 签名 / token 自动续期 / 只读模式 / 多 S3 凭证 / **restic REST backend（§9）**。
 
 **上传路径**：所有 PUT 的请求体流式落临时文件（进程私有目录），同时算 sha256 / md5 / crc32，再走 WPS 三段式直传，
 不进内存。分块上传的每个分块也落盘，Complete 时按请求列出的编号顺序拼接（客户端并发传分块，到达顺序不可靠），
