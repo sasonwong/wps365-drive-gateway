@@ -214,3 +214,20 @@ test("并发请求同时收到 401：只刷新一次，其余直接用新 token 
     for (const r of rs) assert.equal(r.auth, "Bearer a1");
   } finally { t.close(); }
 });
+
+test("WPS 忙（403008006「正在进行文件操作」）：POST 也退避重试，成功后返回", async () => {
+  let calls = 0;
+  const { server, wps, tokenFile } = await makeClient((req, res) => {
+    calls++;
+    res.writeHead(calls <= 2 ? 403 : 200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(calls <= 2 ? { code: 403008006, msg: "正在进行文件操作，请稍后重试" } : { code: 0, data: { ok: true } }));
+  });
+  try {
+    const r = await wps.deleteFile("d", "f"); // POST
+    assert.deepEqual(r, { ok: true });
+    assert.equal(calls, 3);
+  } finally {
+    server.close();
+    fs.rmSync(tokenFile, { force: true });
+  }
+});

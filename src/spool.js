@@ -11,7 +11,11 @@ import { pipeline } from "node:stream/promises";
 // 每个进程一个私有临时目录（0700），退出时整体删除；TMPDIR 可改位置
 let dir = null;
 export function tmpDir() {
-  if (!dir) dir = fs.mkdtempSync(path.join(os.tmpdir(), "wps365-gw-"));
+  if (!dir) {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "wps365-gw-"));
+    // 谁建谁清：不只网关入口，任何用到落盘的进程（测试、脚本）正常退出时都删掉
+    process.once("exit", cleanupTmpDir);
+  }
   return dir;
 }
 export function tmpPath(tag = "body") {

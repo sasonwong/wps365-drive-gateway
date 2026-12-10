@@ -8,6 +8,7 @@ import { DirCache } from "./dircache.js";
 import { createGate } from "./gate.js";
 import { spool, rmQuiet } from "./spool.js";
 import { proxyDownload } from "./download.js";
+import { BUSY, THROTTLED } from "./wps.js";
 
 const TYPES = new Set(["data", "index", "keys", "locks", "snapshots"]);
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -241,7 +242,9 @@ export function createRestApp({
       return res.status(405).end();
     } catch (e) {
       console.error("[rest]", e.message);
-      res.status(e.status ?? 500).type("text/plain").send(e.message);
+      // WPS 限流 / 忙 → 503，restic / rustic 遇到 5xx 会退避重试
+      const status = e.code === BUSY || e.code === THROTTLED ? 503 : (e.status ?? 500);
+      res.status(status).type("text/plain").send(e.message);
     }
   });
 

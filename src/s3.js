@@ -10,6 +10,7 @@ import { createGate } from "./gate.js";
 import { spool, rmQuiet } from "./spool.js";
 import { createChunkDecoder, isStreamingPayload } from "./awschunked.js";
 import { proxyDownload } from "./download.js";
+import { BUSY, THROTTLED } from "./wps.js";
 
 const NS = "http://s3.amazonaws.com/doc/2006-03-01/";
 const MAX_SMALL_BODY = 16 * 1024 * 1024; // 非 PUT 请求体（DeleteObjects / Complete 的 XML）进内存，设上限
@@ -542,6 +543,8 @@ export function createS3App({
 
   // ── 错误处理 ──────────────────────────────────────────────────
   app.use((err, req, res, _next) => {
+    // WPS 限流 / 忙（网关内部重试后仍失败）→ 503 SlowDown：S3 客户端会退避重试，而不是当成硬错误
+    if (err.code === BUSY || err.code === THROTTLED) { err.status = 503; err.s3Code = "SlowDown"; }
     const status = err.status ?? 500;
     if (status >= 500) console.error("[s3]", err.message);
     if (res.headersSent) return res.destroy();

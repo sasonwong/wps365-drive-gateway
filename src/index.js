@@ -30,7 +30,6 @@ const onCrash = (label) => (e) => {
 };
 process.on("unhandledRejection", onCrash("未捕获的 promise 拒绝"));
 process.on("uncaughtException", onCrash("未捕获异常"));
-process.on("exit", cleanupTmpDir); // 请求体临时文件所在的私有目录
 
 // 优雅退出：停止接收新请求，等在途请求（尤其是上传）做完再退，超时强退
 const servers = [];

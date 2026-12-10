@@ -4,6 +4,10 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { Bucket, throttleBody, throttleStream } from "./throttle.js";
 
+// 403008006「正在进行文件操作，请稍后重试」：WPS 对同一目录树上并发操作的拒绝，短暂可恢复
+export const BUSY = 403008006;
+export const THROTTLED = 429000001;
+
 export class WpsClient {
   // rates: { upload, download, uploadConcurrency }（字节/秒，0=不限速）
   // broker: { url, token } —— 有值时进入客户端模式：不碰 refresh_token，只向 broker 要 access token
@@ -205,7 +209,7 @@ export class WpsClient {
   async request(method, uri, body, opts = {}) {
     await this.ensureToken();
     const rawBody = body ? JSON.stringify(body) : undefined;
-    // 限流（429000001，WPS 对 token 校验接口的频率限制，窗口秒级）短退避重试：1s/2s/4s
+    // 限流（429000001，WPS 对 token 校验接口的频率限制，窗口秒级）与「忙」（403008006）短退避重试：1s/2s/4s
     // 默认只对 GET 做网络重试：POST 可能是 create/copy，重试会造出重复对象
     const { retryNet = method === "GET", ...fetchOpts } = opts;
     let refreshed = false;
@@ -233,7 +237,9 @@ export class WpsClient {
           await this.refresh();
           continue;
         }
-      } else if ((data.code === 429000001 || r.status === 429) && attempt < 3) {
+      } else if ((data.code === THROTTLED || r.status === 429 || data.code === BUSY) && attempt < 3) {
+        // 限流，或「正在进行文件操作，请稍后重试」（同一目录树上有别的操作在进行，例如并发删除时
+        // 父目录正在被清理）。两者都是请求被拒、操作没执行，所以 POST 也可以安全重试
         await new Promise((res) => setTimeout(res, 1000 * 2 ** attempt));
         continue;
       }

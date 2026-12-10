@@ -33,3 +33,15 @@ test("缺最后一个 0 长度块 → 报错（body 被截断）", async () => {
 test("非法块长度 → 报错", async () => {
   await assert.rejects(decode(Buffer.from("zz\r\nhello\r\n0\r\n\r\n"), 4), /bad chunk size/);
 });
+
+test("落盘临时目录在进程退出时自动删除（不依赖网关入口注册清理）", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const script = `import { spool, tmpDir } from ${JSON.stringify(new URL("../src/spool.js", import.meta.url).href)};
+    import { Readable } from "node:stream";
+    await spool(Readable.from([Buffer.from("x")]));
+    console.log(tmpDir());`;
+  const dir = execFileSync(process.execPath, ["--input-type=module", "-e", script]).toString().trim();
+  assert.ok(dir.includes("wps365-gw-"));
+  assert.equal(fs.existsSync(dir), false, "临时目录没有被清理");
+});

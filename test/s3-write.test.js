@@ -211,3 +211,14 @@ test("S3 与 REST 共用目录缓存：REST 写入的对象 S3 立即可见", as
     assert.equal(Number(head.headers["content-length"]), blob.length);
   } finally { await t.close(); }
 });
+
+test("WPS 忙且重试用尽：S3 回 503 SlowDown（客户端会退避重试），不是 500", async () => {
+  const t = await setup();
+  try {
+    assert.equal((await t.s3("PUT", "/b/busy.txt", { body: "x" })).status, 200);
+    t.fake.wps.deleteFile = async () => { throw Object.assign(new Error("WPS POST delete: 403 正在进行文件操作 (403008006)"), { code: 403008006 }); };
+    const r = await t.s3("DELETE", "/b/busy.txt");
+    assert.equal(r.status, 503);
+    assert.match(String(r.body), /SlowDown/);
+  } finally { await t.close(); }
+});
